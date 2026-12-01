@@ -99,7 +99,7 @@ export default function ChatInfoPanel({
   let aiState: { text: string; tone: 'ok' | 'off' | 'muted' } | null = null;
   if (instagram) {
     if (!ai) aiState = null;
-    else if (!ai.available) aiState = { text: 'Не работает: на сервере не задан ключ Gemini.', tone: 'off' };
+    else if (!ai.available) aiState = { text: 'Не работает: на сервере не задан ключ OpenAI.', tone: 'off' };
     else if (!ai.enabled) aiState = { text: 'Выключен для всех чатов. Включает руководство в настройках ИИ (кнопка ✦ над списком чатов).', tone: 'off' };
     else if (ai.accountOff) aiState = { text: `Выключен для аккаунта ${accountLabel ?? 'этого чата'} — включает руководство в настройках ИИ.`, tone: 'off' };
     else if (c.aiOff)

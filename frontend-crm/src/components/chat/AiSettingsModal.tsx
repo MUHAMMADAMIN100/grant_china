@@ -152,7 +152,7 @@ export default function AiSettingsModal({ onClose, onSaved }: { onClose: () => v
             <div className="dm-ai-col">
               {!s.available && (
                 <div className="dm-ai-warn">
-                  <Icon name="key_off" size={18} /> На сервере не задан ключ <code>GEMINI_API_KEY</code> — ИИ не может работать.
+                  <Icon name="key_off" size={18} /> На сервере не задан ключ <code>OPENAI_API_KEY</code> — ИИ не может работать. Ключ создаётся на platform.openai.com и вписывается в Railway → Variables.
                 </div>
               )}
               {s.available && !s.instagram && (
@@ -166,6 +166,11 @@ export default function AiSettingsModal({ onClose, onSaved }: { onClose: () => v
                 <span>
                   <strong>{enabled ? 'ИИ отвечает клиентам' : 'ИИ выключен'}</strong>
                   <small>{enabled ? 'В свободных чатах Instagram, круглосуточно.' : 'Включите, когда памятка заполнена и проверена.'}</small>
+                  {s.available && (
+                    <small className="dm-ai-engine" data-testid="ai-engine">
+                      {s.provider === 'gemini' ? 'Gemini' : 'OpenAI'} · {s.model}
+                    </small>
+                  )}
                 </span>
               </label>
 
@@ -243,8 +248,8 @@ export default function AiSettingsModal({ onClose, onSaved }: { onClose: () => v
                               .join(' · ')}
                           </span>
                         )}
-                        {m.result.lead?.fullName && m.result.lead?.phone && <span className="dm-chip ok">В бою здесь создалась бы заявка</span>}
-                        <span className="dm-chip muted">{(m.result.ms / 1000).toFixed(1)} с</span>
+                        {m.result.lead?.phone && <span className="dm-chip ok">В бою: заявка и уведомление менеджерам</span>}
+                        <span className="dm-chip muted" title={m.result.model}>{(m.result.ms / 1000).toFixed(1)} с</span>
                       </div>
                     )}
                   </div>
@@ -266,7 +271,7 @@ export default function AiSettingsModal({ onClose, onSaved }: { onClose: () => v
                   void ask();
                 }}
               >
-                <input value={input} onChange={(e) => setInput(e.target.value)} placeholder={s.available ? 'Сообщение от клиента…' : 'Нужен ключ Gemini'} disabled={!s.available || testing} maxLength={2000} data-testid="ai-test-input" />
+                <input value={input} onChange={(e) => setInput(e.target.value)} placeholder={s.available ? 'Сообщение от клиента…' : 'Нужен ключ OpenAI'} disabled={!s.available || testing} maxLength={2000} data-testid="ai-test-input" />
                 <button type="submit" className="dm-btn-text" disabled={!s.available || testing || !input.trim()} data-testid="ai-test-send">
                   Отправить
                 </button>

@@ -8,11 +8,13 @@ import { RealtimeGateway } from '../../realtime/realtime.gateway';
 import { normalizePhone } from '../../common/phone';
 import { findRepeatOfId } from '../../common/application-repeat';
 import { callGemini, GeminiError, type GeminiTurn } from '../../ai/gemini';
+import { callOpenAiChat, OpenAiError, transcribeOpenAi } from '../../ai/openai';
 import { MetaChatsService } from '../meta/meta-chats.service';
 import { MetaMediaService } from '../meta/meta.media';
 import { instagramAccount, instagramAccounts, instagramConfig, REPLY_WINDOW_MS } from '../meta/meta.config';
 import {
   AI_REPLY_SCHEMA,
+  AI_REPLY_SCHEMA_OPENAI,
   buildSystemPrompt,
   DIRECTION_LABEL,
   DIRECTION_VALUES,
@@ -40,18 +42,29 @@ export interface AiChatSettings {
 }
 
 /**
- * Модель для ответов клиентам. Flash — быстрая: клиент в мессенджере ждёт
- * секунды, а не полминуты, как помощник сотрудников на Pro. Можно сменить
- * переменной AI_CHAT_MODEL без выката кода.
+ * 26.11.2026 — ИИ в Instagram работает на OpenAI (решение владельца: «умная
+ * модель, отвечает как человек, но не дорогая» → GPT mini). Gemini остаётся
+ * только как запасной путь, если ключа OpenAI нет (OPENAI_API_KEY пустой).
+ * Модели меняются переменными окружения без выката кода.
  */
-const DEFAULT_MODEL = 'gemini-flash-latest';
-/** Запасная модель, если основная перегружена (503/429) или недоступна. */
-const FALLBACK_MODEL = 'gemini-pro-latest';
+type Provider = 'openai' | 'gemini';
+/** Актуальная «мини» OpenAI на 26.11.2026: умная, при этом ~1 цент за ответ клиенту. */
+const OPENAI_DEFAULT_MODEL = 'gpt-5.4-mini';
+/** Запасная: основная недоступна ключу (404) или перегружена (5xx). Дешевле, тоже GPT-5. */
+const OPENAI_FALLBACK_MODEL = 'gpt-5-mini';
+const OPENAI_TRANSCRIBE_MODEL = 'gpt-4o-mini-transcribe';
+/** Если модели расшифровки нет у ключа — старая проверенная. */
+const OPENAI_TRANSCRIBE_FALLBACK = 'whisper-1';
+const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
+const GEMINI_FALLBACK_MODEL = 'gemini-pro-latest';
+const PROVIDER_LABEL: Record<Provider, string> = { openai: 'OpenAI', gemini: 'Gemini' };
 
 /** Клиент часто пишет несколькими сообщениями подряд — ждём паузу, отвечаем на всё сразу. */
 const DEBOUNCE_MS = Number(process.env.AI_CHAT_DEBOUNCE_MS) || 5000;
 /** Отвечаем только на свежие сообщения: после включения ИИ или перезапуска он не разбирает старые хвосты. */
 const FRESH_MS = 20 * 60_000;
+/** «Опоздавшее» сообщение клиента: отправлено не раньше чем за минуту до нашего ответа, а записано после него. */
+const LATE_MS = 60_000;
 /** Сколько последних сообщений переписки видит модель. */
 const HISTORY = 40;
 /** Предохранитель от бесконечной переписки и расходов: столько ответов ИИ в чате за сутки. */
@@ -103,8 +116,12 @@ const IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic
 @Injectable()
 export class ChatAiService implements OnModuleInit {
   private readonly logger = new Logger(ChatAiService.name);
-  private readonly apiKey: string | null;
-  private readonly model: string;
+  private readonly openaiKey: string | null;
+  private readonly openaiModel: string;
+  private readonly openaiFallback: string;
+  private readonly transcribeModel: string;
+  private readonly geminiKey: string | null;
+  private readonly geminiModel: string;
 
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private running = new Set<string>();
@@ -120,8 +137,25 @@ export class ChatAiService implements OnModuleInit {
     private realtime: RealtimeGateway,
     private activity: ActivityService,
   ) {
-    this.apiKey = config.get<string>('GEMINI_API_KEY') || config.get<string>('GOOGLE_API_KEY') || null;
-    this.model = config.get<string>('AI_CHAT_MODEL') || DEFAULT_MODEL;
+    this.openaiKey = config.get<string>('OPENAI_API_KEY')?.trim() || null;
+    this.openaiModel = config.get<string>('OPENAI_MODEL')?.trim() || OPENAI_DEFAULT_MODEL;
+    this.openaiFallback = config.get<string>('OPENAI_FALLBACK_MODEL')?.trim() || OPENAI_FALLBACK_MODEL;
+    this.transcribeModel = config.get<string>('OPENAI_TRANSCRIBE_MODEL')?.trim() || OPENAI_TRANSCRIBE_MODEL;
+    this.geminiKey = config.get<string>('GEMINI_API_KEY') || config.get<string>('GOOGLE_API_KEY') || null;
+    this.geminiModel = config.get<string>('AI_CHAT_MODEL') || GEMINI_DEFAULT_MODEL;
+    const p = this.provider();
+    this.logger.log(p ? `ИИ в Instagram: ${PROVIDER_LABEL[p]}, модель ${this.model}` : 'ИИ в Instagram: нет ключа (OPENAI_API_KEY) — отключён');
+  }
+
+  /** Кто отвечает клиентам: OpenAI, если задан его ключ; иначе Gemini (как было до 26.11.2026). */
+  private provider(): Provider | null {
+    if (this.openaiKey) return 'openai';
+    if (this.geminiKey) return 'gemini';
+    return null;
+  }
+
+  private get model(): string {
+    return this.provider() === 'gemini' ? this.geminiModel : this.openaiModel;
   }
 
   onModuleInit() {
@@ -131,7 +165,7 @@ export class ChatAiService implements OnModuleInit {
   }
 
   isAvailable() {
-    return !!this.apiKey;
+    return this.provider() !== null;
   }
 
   // =================================================================== настройки
@@ -158,13 +192,14 @@ export class ChatAiService implements OnModuleInit {
       model: this.model,
       template: NOTES_TEMPLATE,
       igAccounts: this.meta.instagramAccountsInfo(),
+      provider: this.provider(),
     };
   }
 
   async saveSettings(dto: { enabled?: boolean; notes?: string; accounts?: string[] | null }, user: CurrentUser) {
     const cur = await this.settings();
     if (dto.enabled === true && !this.isAvailable()) {
-      throw new BadRequestException('ИИ нельзя включить: на сервере не задан ключ GEMINI_API_KEY.');
+      throw new BadRequestException('ИИ нельзя включить: на сервере не задан ключ OPENAI_API_KEY.');
     }
     // Галочки — только среди подключённых аккаунтов; отмечены все — значит «во всех» (null).
     let accounts = cur.accounts;
@@ -212,7 +247,7 @@ export class ChatAiService implements OnModuleInit {
 
   /** Поставить чат в очередь на ответ (с паузой — вдруг клиент допишет). */
   schedule(conversationId: string, delay = DEBOUNCE_MS) {
-    if (!this.apiKey) return;
+    if (!this.isAvailable()) return;
     if (this.running.has(conversationId)) {
       // Модель уже думает над этим чатом — по окончании ответ проверит свежесть и перезапустится.
       this.dirty.add(conversationId);
@@ -279,9 +314,28 @@ export class ChatAiService implements OnModuleInit {
       take: HISTORY,
       include: { chatAttachments: { select: { kind: true, storedName: true, mimeType: true, size: true, downloadState: true, url: true } } },
     });
-    const last = recent[0];
-    if (!last || last.direction !== MessageDirection.INBOUND) return; // уже ответили
-    if (Date.now() - last.sentAt.getTime() > FRESH_MS) return;
+    // Неотвеченные сообщения клиента — после нашего последнего ответа. Плюс
+    // «опоздавшие»: записаны в CRM уже после ответа, хотя отправлены чуть раньше
+    // него (сообщения пачкой пишутся не по порядку: на первом создаётся чат и
+    // грузится профиль). Их переносим в конец — модель ответит и на них.
+    const byTime = [...recent].reverse();
+    let lastOutIdx = -1;
+    for (let i = byTime.length - 1; i >= 0; i--) {
+      if (byTime[i].direction !== MessageDirection.INBOUND) {
+        lastOutIdx = i;
+        break;
+      }
+    }
+    // Наш последний ответ — по времени записи в CRM: всё, что записано раньше, модель видела.
+    let lastOut: (typeof byTime)[number] | null = null;
+    for (const m of byTime) if (m.direction !== MessageDirection.INBOUND && (!lastOut || m.createdAt > lastOut.createdAt)) lastOut = m;
+    const isLate = (m: (typeof byTime)[number]) =>
+      m.direction === MessageDirection.INBOUND && !!lastOut && m.createdAt > lastOut.createdAt && lastOut.sentAt.getTime() - m.sentAt.getTime() < LATE_MS;
+    const head = byTime.slice(0, lastOutIdx + 1);
+    const before = head.filter((m) => !isLate(m));
+    const unanswered = [...head.filter(isLate), ...byTime.slice(lastOutIdx + 1)];
+    if (!unanswered.length) return; // уже ответили
+    if (Date.now() - Math.max(...unanswered.map((m) => m.sentAt.getTime())) > FRESH_MS) return;
 
     const dayAgo = new Date(Date.now() - 86400_000);
     const aiToday = await this.prisma.channelMessage.count({ where: { conversationId, byAi: true, sentAt: { gte: dayAgo } } });
@@ -290,11 +344,8 @@ export class ChatAiService implements OnModuleInit {
       return;
     }
 
-    // Неотвеченные сообщения клиента — от последнего нашего ответа до конца.
-    const chrono = [...recent].reverse();
-    let firstUnanswered = chrono.length;
-    for (let i = chrono.length - 1; i >= 0 && chrono[i].direction === MessageDirection.INBOUND; i--) firstUnanswered = i;
-    const unanswered = chrono.slice(firstUnanswered);
+    const chrono = [...before, ...unanswered];
+    const firstUnanswered = before.length;
     if (unanswered.some((m) => m.chatAttachments.some((a) => a.downloadState === 'PENDING'))) {
       const tries = (this.mediaWaits.get(conversationId) ?? 0) + 1;
       if (tries <= MEDIA_WAIT_TRIES) {
@@ -323,7 +374,14 @@ export class ChatAiService implements OnModuleInit {
       });
     } catch (e) {
       this.logger.warn(`ИИ не ответил в чате ${conversationId}: ${(e as Error).message}`);
-      await this.handoff(conv, 'ИИ не смог подготовить ответ (сбой сервиса Gemini) — ответьте клиенту сами.');
+      const p = this.provider();
+      const why =
+        e instanceof OpenAiError && e.code === 'insufficient_quota'
+          ? 'на счёте OpenAI закончились деньги'
+          : e instanceof OpenAiError && e.status === 401
+            ? 'ключ OpenAI не подходит'
+            : `сбой ${p ? PROVIDER_LABEL[p] : 'ИИ'}`;
+      await this.handoff(conv, `ИИ не смог подготовить ответ (${why}) — ответьте клиенту сами.`);
       return;
     } finally {
       this.meta.emitTyping(conv.id, false);
@@ -332,13 +390,18 @@ export class ChatAiService implements OnModuleInit {
     // Пока модель думала, мир мог измениться.
     const fresh = await this.prisma.conversation.findFirst({ where: { id: conversationId, deletedAt: null }, select: { assignedToId: true, aiOff: true } });
     if (!fresh || fresh.assignedToId || fresh.aiOff) return;
+    // Клиент написал, пока модель думала (в том числе «опоздавшее» сообщение со
+    // временем раньше последнего) — этот ответ выбрасываем: по окончании run()
+    // перезапустит, и ИИ ответит на всё сразу. Отметку ставит schedule() на
+    // каждое новое сообщение клиента — сравнивать часы не нужно.
+    if (this.dirty.has(conversationId)) return;
     const newest = await this.prisma.channelMessage.findFirst({
       where: { conversationId, deletedAt: null },
       orderBy: { sentAt: 'desc' },
       select: { id: true, direction: true },
     });
-    if (newest?.id !== last.id) {
-      if (newest?.direction === MessageDirection.INBOUND) this.dirty.add(conversationId); // клиент дописал — ответим на всё
+    if (newest && newest.id !== recent[0].id) {
+      if (newest.direction === MessageDirection.INBOUND) this.dirty.add(conversationId);
       return;
     }
     if (!(await this.settings()).enabled) return;
@@ -366,13 +429,13 @@ export class ChatAiService implements OnModuleInit {
       if (m.deletedByContactAt) pieces.push('[клиент удалил это сообщение]');
       else {
         for (const a of m.chatAttachments) {
-          let attached = false;
+          let attached: { ok: boolean; note?: string } = { ok: false };
           if (role === 'user' && i >= firstUnanswered && mediaLeft > 0 && a.storedName && a.downloadState !== 'FAILED') {
             attached = await this.attachMedia(a, media);
-            if (attached) mediaLeft--;
+            if (attached.ok) mediaLeft--;
           }
           const label = KIND_TEXT[a.kind] ?? '[вложение]';
-          pieces.push(attached ? label.replace(']', ' — приложено]') : label);
+          pieces.push(attached.note ?? (attached.ok ? label.replace(']', ' — приложено]') : label));
         }
         if (m.text) pieces.push(m.text);
       }
@@ -390,24 +453,41 @@ export class ChatAiService implements OnModuleInit {
     return turns;
   }
 
-  private async attachMedia(a: { kind: string; storedName: string | null; mimeType: string | null; size: number | null }, out: NonNullable<GeminiTurn['media']>): Promise<boolean> {
-    if (!a.storedName) return false;
+  /**
+   * Фото — картинкой в запрос. Голосовое: Gemini слушает звук сам, а текстовые
+   * GPT аудио не принимают — для OpenAI голосовое сначала расшифровывается
+   * (OPENAI_TRANSCRIBE_MODEL), и модель получает текст.
+   */
+  private async attachMedia(
+    a: { kind: string; storedName: string | null; mimeType: string | null; size: number | null },
+    out: NonNullable<GeminiTurn['media']>,
+  ): Promise<{ ok: boolean; note?: string }> {
+    if (!a.storedName) return { ok: false };
     try {
       if (a.kind === 'IMAGE' && IMAGE_MIME.has((a.mimeType ?? '').toLowerCase()) && (a.size ?? 0) <= MAX_IMAGE_BYTES) {
         const buf = await fs.promises.readFile(this.media.filePath(a.storedName));
         out.push({ mimeType: (a.mimeType ?? 'image/jpeg').toLowerCase(), data: buf.toString('base64') });
-        return true;
+        return { ok: true };
       }
       if (a.kind === 'AUDIO') {
         const wav = await this.media.audioForAi(a.storedName);
-        if (!wav) return false;
+        if (!wav) return { ok: false };
+        if (this.provider() === 'openai') {
+          const transcribe = (model: string) => transcribeOpenAi({ apiKey: this.openaiKey!, model, audio: wav, fileName: 'voice.wav', mime: 'audio/wav', timeoutSec: 45 });
+          const text = await transcribe(this.transcribeModel).catch((e) => {
+            if (e instanceof OpenAiError && (e.status === 404 || e.code === 'model_not_found') && this.transcribeModel !== OPENAI_TRANSCRIBE_FALLBACK) return transcribe(OPENAI_TRANSCRIBE_FALLBACK);
+            throw e;
+          });
+          return { ok: true, note: text ? `[голосовое сообщение, расшифровка: «${text.slice(0, 3000)}»]` : '[голосовое сообщение — речь не разобрана]' };
+        }
         out.push({ mimeType: 'audio/wav', data: wav.toString('base64') });
-        return true;
+        return { ok: true };
       }
     } catch (e) {
       this.logger.warn(`ИИ: файл клиента не прочитан: ${(e as Error).message}`);
+      if (a.kind === 'AUDIO') return { ok: false, note: '[голосовое сообщение — не удалось расшифровать]' };
     }
-    return false;
+    return { ok: false };
   }
 
   // =================================================================== модель
@@ -445,7 +525,8 @@ export class ChatAiService implements OnModuleInit {
     existingCard: { fullName: string; phone: string | null } | null;
     accountId?: string | null;
   }): Promise<AiReply> {
-    if (!this.apiKey) throw new ServiceUnavailableException('ИИ недоступен: на сервере не задан ключ GEMINI_API_KEY.');
+    const provider = this.provider();
+    if (!provider) throw new ServiceUnavailableException('ИИ недоступен: на сервере не задан ключ OPENAI_API_KEY.');
     const cat = await this.catalog();
     const system = buildSystemPrompt({
       notes: input.notes,
@@ -460,10 +541,11 @@ export class ChatAiService implements OnModuleInit {
       existingCard: input.existingCard,
       now: new Date(),
     });
+    if (provider === 'openai') return this.generateOpenAi(system, input.turns);
     const call = (model: string) =>
       callGemini({
         model,
-        apiKey: this.apiKey!,
+        apiKey: this.geminiKey!,
         system,
         turns: input.turns,
         maxOutputTokens: 4096,
@@ -477,9 +559,9 @@ export class ChatAiService implements OnModuleInit {
       res = await call(this.model);
     } catch (e) {
       const status = (e as GeminiError).status;
-      if (e instanceof GeminiError && (status === 429 || status === 503 || status === 500 || status === 404) && this.model !== FALLBACK_MODEL) {
-        this.logger.warn(`ИИ: модель «${this.model}» не ответила (${status}), пробую «${FALLBACK_MODEL}»`);
-        res = await call(FALLBACK_MODEL);
+      if (e instanceof GeminiError && (status === 429 || status === 503 || status === 500 || status === 404) && this.model !== GEMINI_FALLBACK_MODEL) {
+        this.logger.warn(`ИИ: модель «${this.model}» не ответила (${status}), пробую «${GEMINI_FALLBACK_MODEL}»`);
+        res = await call(GEMINI_FALLBACK_MODEL);
       } else throw e;
     }
     if (res.finishReason === 'SAFETY') {
@@ -487,6 +569,43 @@ export class ChatAiService implements OnModuleInit {
     }
     const parsed = parseAiReply(res.text);
     if (!parsed) throw new Error(`ответ модели не разобран: ${res.text.slice(0, 200)}`);
+    return parsed;
+  }
+
+  /**
+   * OpenAI: основная модель, при недоступности (404 — нет у ключа, 429 —
+   * лимит, 5xx — перегрузка) — запасная. Кончились деньги (insufficient_quota)
+   * — запасная не поможет, сразу ошибка.
+   */
+  private async generateOpenAi(system: string, turns: GeminiTurn[]): Promise<AiReply> {
+    const call = (model: string) =>
+      callOpenAiChat({
+        model,
+        apiKey: this.openaiKey!,
+        system,
+        turns,
+        schema: AI_REPLY_SCHEMA_OPENAI as unknown as Record<string, unknown>,
+        maxOutputTokens: 4000,
+        timeoutSec: 45,
+        reasoningEffort: 'low',
+      });
+    let res;
+    try {
+      res = await call(this.openaiModel);
+    } catch (e) {
+      const err = e as OpenAiError;
+      // 404 — модели нет у ключа; 429 — лимит запросов (у каждой модели свой); 5xx — сбой у OpenAI.
+      const retryable = e instanceof OpenAiError && err.code !== 'insufficient_quota' && (err.status === 404 || err.status === 429 || err.status >= 500 || err.code === 'model_not_found');
+      if (retryable && this.openaiFallback && this.openaiFallback !== this.openaiModel) {
+        this.logger.warn(`ИИ: модель «${this.openaiModel}» не ответила (${err.status} ${err.code ?? ''}), пробую «${this.openaiFallback}»`);
+        res = await call(this.openaiFallback);
+      } else throw e;
+    }
+    if (res.refusal) {
+      return { reply: '', handoff: true, handoffReason: 'ИИ не стал отвечать на это сообщение (правила OpenAI) — ответьте сами.', lead: null };
+    }
+    const parsed = parseAiReply(res.text);
+    if (!parsed) throw new Error(`ответ модели не разобран (${res.finishReason}): ${res.text.slice(0, 200)}`);
     return parsed;
   }
 
@@ -514,18 +633,31 @@ export class ChatAiService implements OnModuleInit {
       return { ...r, ms: Date.now() - started, model: this.model };
     } catch (e) {
       if (e instanceof GeminiError) throw new ServiceUnavailableException(`Gemini не ответил: ${e.message}`);
+      if (e instanceof OpenAiError) {
+        throw new ServiceUnavailableException(
+          e.code === 'insufficient_quota'
+            ? 'OpenAI: на счёте закончились деньги — пополните баланс на platform.openai.com (Billing).'
+            : e.status === 401
+              ? 'OpenAI: ключ не подходит — проверьте OPENAI_API_KEY в Railway (ключ создаётся на platform.openai.com → API keys).'
+              : `OpenAI не ответил: ${e.message}`,
+        );
+      }
       throw e;
     }
   }
 
   // =================================================================== последствия
 
-  /** Есть имя и телефон, а карточки у чата нет — заявка из Instagram. */
+  /**
+   * Клиент дал номер, а карточки у чата нет — заявка из Instagram.
+   * 26.11.2026 — достаточно номера: не назвался — имя из профиля Instagram
+   * (решение владельца), в комментарии об этом пометка.
+   */
   private async maybeCreateApplication(conversationId: string, lead: AiLead) {
-    const fullName = (lead.fullName ?? '').replace(/\s+/g, ' ').trim();
+    const saidName = (lead.fullName ?? '').replace(/\s+/g, ' ').trim();
     const phone = (lead.phone ?? '').trim();
     const phoneNormalized = normalizePhone(phone);
-    if (fullName.length < 2 || !phoneNormalized || phoneNormalized.replace(/\D/g, '').length < 9) return;
+    if (!phoneNormalized || phoneNormalized.replace(/\D/g, '').length < 9) return;
     const known = DIRECTION_VALUES.includes(lead.direction as Direction);
     // Уровень обязателен в заявке. Не назвал — ставим бакалавриат и честно
     // пишем в комментарии, что его надо уточнить.
@@ -534,7 +666,12 @@ export class ChatAiService implements OnModuleInit {
     const created = await this.prisma.$transaction(async (tx) => {
       const conv = await tx.conversation.findUnique({ where: { id: conversationId }, select: { applicationId: true, studentId: true, username: true, title: true, accountId: true } });
       if (!conv || conv.applicationId || conv.studentId) return null;
+      // Имени в профиле нет — заголовок чата равен нику; тогда пишем «@ник», чтобы было понятно, что это ник.
+      const title = (conv.title ?? '').trim();
+      const profileName = title && title !== conv.username ? title : conv.username ? `@${conv.username}` : title;
+      const fullName = saidName.length >= 2 ? saidName : profileName || 'Клиент из Instagram';
       const comment = [
+        saidName.length >= 2 ? null : 'Клиент не назвался — имя взято из профиля Instagram.',
         lead.age ? `Возраст / класс: ${lead.age}` : null,
         lead.interest ? `Интересует: ${lead.interest}` : null,
         known ? null : 'Уровень ИИ не узнал — уточните (стоит «Бакалавриат» по умолчанию).',
@@ -556,7 +693,7 @@ export class ChatAiService implements OnModuleInit {
         select: { id: true, fullName: true, phone: true },
       });
       await tx.conversation.update({ where: { id: conversationId }, data: { applicationId: app.id } });
-      return app;
+      return { ...app, accountId: conv.accountId };
     });
     if (!created) return;
     this.logger.log(`ИИ создал заявку ${created.id} из чата ${conversationId}`);
@@ -572,8 +709,8 @@ export class ChatAiService implements OnModuleInit {
       .catch(() => undefined);
     void this.meta.notifyAllStaff({
       type: 'APPLICATION_NEW',
-      title: 'ИИ создал заявку из Instagram',
-      message: `${created.fullName}, ${created.phone} — ${DIRECTION_LABEL[direction]}`,
+      title: `Клиент оставил номер в ${this.meta.igLabel(created.accountId)} — новая заявка`,
+      message: `${created.fullName}, ${created.phone} — ${DIRECTION_LABEL[direction]}. Свяжитесь с клиентом.`,
       payload: { applicationId: created.id, conversationId },
     });
     this.realtime.emitAllStaff('application:new', { id: created.id });

@@ -235,8 +235,10 @@ export interface AiChatSettings {
   igAccounts: Array<{ id: string; username: string | null; primary: boolean }>;
   updatedAt: string | null;
   updatedByName: string | null;
-  /** Ключ Gemini на сервере задан. */
+  /** Ключ ИИ на сервере задан (с 26.11.2026 — OPENAI_API_KEY). */
   available: boolean;
+  /** Кто отвечает клиентам: OpenAI, Gemini (если ключа OpenAI нет) или никто. */
+  provider: 'openai' | 'gemini' | null;
   /** Instagram подключён. */
   instagram: boolean;
   model: string;
