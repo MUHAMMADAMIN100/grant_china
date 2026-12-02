@@ -38,6 +38,7 @@ import { LeadSourcesModule } from './lead-sources/lead-sources.module';
 import { AiModule } from './ai/ai.module';
 import { MessagingModule } from './messaging/messaging.module';
 import { AnalyticsModule } from './analytics/analytics.module';
+import { HealthModule } from './health/health.controller';
 
 // Проблема E аудита: ServeStaticModule отдавал ВЕСЬ каталог /uploads (сканы
 // паспортов, BANK/MEDICAL справки, фото студентов) анониму без всякой
@@ -116,6 +117,7 @@ if (!UPLOADS_PROTECTED) {
     AiModule,
     MessagingModule,
     AnalyticsModule,
+    HealthModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
